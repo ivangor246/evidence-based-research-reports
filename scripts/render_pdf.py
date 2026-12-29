@@ -17,6 +17,7 @@ import os
 import re
 import sys
 from datetime import date
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -46,6 +47,7 @@ BLUE = colors.HexColor("#2463A0")
 MUTED = colors.HexColor("#5C6A7A")
 PALE = colors.HexColor("#EFF5FA")
 SOURCE_PATTERN = re.compile(r"\[(S\d+)\]")
+PERCENT = re.compile(r"\d\s*[%％‰٪]")
 CONTROL_PATTERN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 LABELS = {
@@ -65,16 +67,82 @@ def clean(value: object) -> str:
 
 
 def is_http_url(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.scheme in ("https", "http") and bool(parsed.netloc)
+    if any(c.isspace() for c in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        return (parsed.scheme in ("https", "http") and bool(parsed.hostname)
+                and parsed.username is None and (parsed.port is None or parsed.port > 0))
+    except ValueError:
+        return False
+
+
+def valid_date(value: object, partial: bool = False) -> bool:
+    raw = clean(value)
+    if partial and re.fullmatch(r"\d{4}(-\d{2})?", raw):
+        raw += "-01" * (2 - raw.count("-"))
+    try:
+        return date.fromisoformat(raw).isoformat() == raw
+    except ValueError:
+        return False
+
+
+def checked_text(item: dict) -> str:
+    """Recompute a declared number and bind the checked value to the printed claim."""
+    text = clean(item.get("text"))
+    if "calc" not in item:
+        if "{result}" in text or item.get("basis") == "calculation":
+            raise ValueError("calculation needs calc with inputs, operation and result")
+        return text
+    calc = item["calc"]
+    if (item.get("basis") != "calculation" or not isinstance(calc, dict)
+            or text.count("{result}") != 1):
+        raise ValueError("use basis calculation, a calc object and one {result} in text")
+    values, result = calc.get("inputs"), clean(calc.get("result"))
+    if (not isinstance(values, list) or not values
+            or not re.fullmatch(r"-?\d+(?:[.,]\d+)?", result)):
+        raise ValueError("expected numeric inputs and a decimal result")
+    try:
+        numbers = [Decimal(str(x)) for x in values]
+        if not all(n.is_finite() for n in numbers):
+            raise ValueError("expected finite inputs")
+        op = calc.get("op")
+        if op == "sum":
+            actual = sum(numbers, Decimal(0))
+        else:
+            if len(numbers) != 2:
+                raise ValueError("expected two inputs")
+            a, b = numbers
+            if op == "difference":
+                actual = a - b
+            elif op == "product":
+                actual = a * b
+            elif op == "ratio":
+                actual = a / b
+            elif op == "share_pct":
+                actual = 100 * a / b
+            elif op == "change_pct":
+                if a <= 0:
+                    raise ValueError("change_pct requires a positive baseline")
+                actual = 100 * (b - a) / a
+            else:
+                raise ValueError("unknown calculation operation")
+        expected = Decimal(result.replace(",", "."))
+        if actual.quantize(expected, rounding=ROUND_HALF_UP) != expected:
+            raise ValueError(f"calculation mismatch, computed {actual}, stated {result}")
+    except DecimalException as exc:
+        raise ValueError("invalid numeric input, precision or division by zero") from exc
+    return text.replace("{result}", result)
 
 
 def validate(report: object) -> list[str]:
     errors: list[str] = []
     if not isinstance(report, dict):
         return ["Root must be a JSON object"]
-    if not clean(report.get("title")):
+    if not isinstance(report.get("title"), str) or not clean(report.get("title")):
         errors.append("title: expected a nonempty string")
+    if "date" in report and not valid_date(report["date"]):
+        errors.append("date: expected YYYY-MM-DD")
     if not isinstance(report.get("language", "en"), str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", report.get("language", "en")):
         errors.append("language: use a valid BCP 47 language tag")
     if "labels" in report and not isinstance(report["labels"], dict):
@@ -91,7 +159,7 @@ def validate(report: object) -> list[str]:
     if not report.get("sections"):
         errors.append("sections: include at least one research section")
 
-    source_ids: set[str] = set()
+    sources: dict[str, dict] = {}
     used_source_ids: set[str] = set()
     for i, src in enumerate(report.get("sources", [])):
         path = f"sources[{i}]"
@@ -99,24 +167,48 @@ def validate(report: object) -> list[str]:
             errors.append(f"{path}: expected an object")
             continue
         sid = clean(src.get("id"))
-        if not re.fullmatch(r"S\d+", sid):
+        if not re.fullmatch(r"S\d+", sid) or sid != src.get("id"):
             errors.append(f"{path}.id: expected S1, S2, ...")
-        if sid in source_ids:
+        if sid in sources:
             errors.append(f"{path}.id: duplicate {sid}")
-        source_ids.add(sid)
-        if not clean(src.get("title")):
+        sources[sid] = src
+        if not isinstance(src.get("title"), str) or not clean(src.get("title")):
             errors.append(f"{path}.title: required")
+        if not any(isinstance(src.get(k), str) and clean(src[k])
+                   for k in ("url", "publisher", "origin")):
+            errors.append(f"{path}: give a URL, publisher or file origin")
         if src.get("url") and not is_http_url(clean(src["url"])):
             errors.append(f"{path}.url: expected an HTTP(S) source URL")
+        for field in ("published", "accessed"):
+            if field in src and not valid_date(src[field], partial=field == "published"):
+                errors.append(f"{path}.{field}: invalid date")
+        if (src.get("accessed") and src.get("published")
+                and clean(src["published"]) > clean(src["accessed"])):
+            errors.append(f"{path}: publication after access date")
 
-    def check_inline_refs(text: object, path: str) -> None:
-        for sid in SOURCE_PATTERN.findall(clean(text)):
-            if sid not in source_ids:
+    def check_inline_refs(text: object, path: str) -> set[str]:
+        ids = set(SOURCE_PATTERN.findall(clean(text)))
+        for sid in ids:
+            if sid not in sources:
                 errors.append(f"{path}: unknown source {sid}")
             else:
                 used_source_ids.add(sid)
+        return ids
+
+    for field in ("title", "subtitle", "scope"):
+        check_inline_refs(report.get(field), field)
 
     def check_refs(item: dict, path: str) -> None:
+        if not isinstance(item.get("text"), str) or not clean(item.get("text")):
+            errors.append(f"{path}.text: required")
+            return
+        try:
+            text = checked_text(item)
+        except ValueError as exc:
+            errors.append(f"{path}: {exc}")
+            text = item["text"]
+        check_inline_refs(item.get("title"), path + ".title")
+        inline = check_inline_refs(text, path)
         basis = item.get("basis")
         if basis is not None and basis not in ("fact", "calculation", "inference", "hypothesis"):
             errors.append(f"{path}.basis: use fact, calculation, inference or hypothesis")
@@ -126,18 +218,23 @@ def validate(report: object) -> list[str]:
             return
         if basis in ("fact", "calculation", "inference") and not refs:
             errors.append(f"{path}: {basis} needs source or data-origin references")
+        if basis != "hypothesis" and PERCENT.search(text) and not (refs or inline):
+            errors.append(f"{path}: cite the source of the percentage")
         for sid in refs:
-            if sid not in source_ids:
+            if sid not in sources:
                 errors.append(f"{path}: unknown source {sid}")
             else:
                 used_source_ids.add(sid)
-        check_inline_refs(item.get("text", ""), path)
+        if basis in ("fact", "calculation", "inference"):
+            for sid in inline | set(refs):
+                if sid in sources and not clean(sources[sid].get("locator")):
+                    errors.append(f"{path}: give a passage, table or record locator for {sid}")
 
     for i, item in enumerate(report.get("summary", [])):
         if isinstance(item, dict):
             check_refs(item, f"summary[{i}]")
         elif isinstance(item, str):
-            check_inline_refs(item, f"summary[{i}]")
+            check_refs({"text": item}, f"summary[{i}]")
         else:
             errors.append(f"summary[{i}]: expected text or a claim object")
 
@@ -151,9 +248,10 @@ def validate(report: object) -> list[str]:
         if not isinstance(section, dict) or not clean(section.get("title")):
             errors.append(f"sections[{i}]: expected title")
             continue
+        check_inline_refs(section["title"], f"sections[{i}].title")
         blocks = section.get("blocks", [])
-        if not isinstance(blocks, list):
-            errors.append(f"sections[{i}].blocks: expected an array")
+        if not isinstance(blocks, list) or not blocks:
+            errors.append(f"sections[{i}].blocks: expected a nonempty array")
             continue
         for j, block in enumerate(blocks):
             path = f"sections[{i}].blocks[{j}]"
@@ -165,20 +263,25 @@ def validate(report: object) -> list[str]:
                 errors.append(f"{path}.type: unknown block type {kind}")
                 continue
             if kind == "bullets":
-                if not isinstance(block.get("items"), list):
-                    errors.append(f"{path}.items: expected an array")
+                if not isinstance(block.get("items"), list) or not block["items"]:
+                    errors.append(f"{path}.items: expected a nonempty array")
                 else:
                     for k, bullet in enumerate(block["items"]):
                         if isinstance(bullet, dict):
                             check_refs(bullet, f"{path}.items[{k}]")
                         elif isinstance(bullet, str):
-                            check_inline_refs(bullet, f"{path}.items[{k}]")
+                            check_refs({"text": bullet}, f"{path}.items[{k}]")
                         else:
                             errors.append(f"{path}.items[{k}]: expected text or a claim object")
             elif kind == "table":
                 headers, rows = block.get("headers"), block.get("rows")
+                table_ids = check_inline_refs(block.get("caption"), path + ".caption")
+                has_percent = bool(PERCENT.search(clean(block.get("caption"))))
                 if not isinstance(headers, list) or not 1 <= len(headers) <= 5:
                     errors.append(f"{path}.headers: expected 1–5 columns")
+                else:
+                    for column, header in enumerate(headers):
+                        table_ids.update(check_inline_refs(header, f"{path}.headers[{column}]"))
                 if not isinstance(rows, list) or not rows:
                     errors.append(f"{path}.rows: expected nonempty array")
                 elif isinstance(headers, list):
@@ -186,26 +289,22 @@ def validate(report: object) -> list[str]:
                         if not isinstance(row, list) or len(row) != len(headers):
                             errors.append(f"{path}.rows[{k}]: expected {len(headers)} cells")
                             continue
-                        for cell in row:
-                            for sid in SOURCE_PATTERN.findall(clean(cell)):
-                                if sid not in source_ids:
-                                    errors.append(f"{path}: unknown inline source {sid}")
+                        for column, cell in enumerate(row):
+                            table_ids.update(check_inline_refs(cell, f"{path}.rows[{k}][{column}]"))
+                            has_percent |= bool(PERCENT.search(clean(cell)))
                 table_refs = block.get("sources", [])
                 if not isinstance(table_refs, list):
                     errors.append(f"{path}.sources: expected an array")
                     table_refs = []
                 for sid in table_refs:
-                    if sid not in source_ids:
+                    if sid not in sources:
                         errors.append(f"{path}: unknown source {sid}")
                     else:
                         used_source_ids.add(sid)
-                cell_refs = {
-                    sid for row in (rows if isinstance(rows, list) else [])
-                    if isinstance(row, list) for cell in row
-                    for sid in SOURCE_PATTERN.findall(clean(cell))
-                }
-                if not cell_refs.issubset(set(table_refs)):
-                    errors.append(f"{path}.sources: include every source cited in table cells")
+                if not table_ids.issubset(set(table_refs)):
+                    errors.append(f"{path}.sources: include every source cited in the table")
+                if has_percent and not table_refs:
+                    errors.append(f"{path}: cite the source of the percentage")
                 widths = block.get("col_widths")
                 header_count = len(headers) if isinstance(headers, list) else 0
                 if widths is not None and (
@@ -214,13 +313,11 @@ def validate(report: object) -> list[str]:
                 ):
                     errors.append(f"{path}.col_widths: use positive widths matching the columns")
             else:
-                if not clean(block.get("text")):
-                    errors.append(f"{path}.text: required")
                 check_refs(block, path)
     for field in ("methodology", "limitations"):
         for index, value in enumerate(report.get(field, [])):
             check_inline_refs(value, f"{field}[{index}]")
-    for sid in sorted(source_ids - used_source_ids):
+    for sid in sorted(sources.keys() - used_source_ids):
         errors.append(f"sources: {sid} is unused; remove it or cite it")
     return errors
 
@@ -454,9 +551,10 @@ def render(report: dict, output: Path) -> None:
     def claim(item: object) -> str:
         if isinstance(item, str):
             return markup(item)
-        cited_in_text = set(SOURCE_PATTERN.findall(clean(item.get("text", ""))))
+        text = checked_text(item)
+        cited_in_text = set(SOURCE_PATTERN.findall(text))
         suffix = inline_refs([sid for sid in item.get("sources", []) if sid not in cited_in_text])
-        return markup(item.get("text", "")) + ("  " + suffix if suffix else "")
+        return markup(text) + ("  " + suffix if suffix else "")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     doc = ResearchDocTemplate(
@@ -538,9 +636,9 @@ def render(report: dict, output: Path) -> None:
         ]))
         items: list[object] = [table, Spacer(1, 6)]
         caption = markup(block.get("caption", ""))
-        table_text = " ".join(clean(cell) for row in block["rows"] for cell in row)
-        cited_in_cells = set(SOURCE_PATTERN.findall(table_text))
-        refs = inline_refs([sid for sid in block.get("sources", []) if sid not in cited_in_cells])
+        parts = [*headers, block.get("caption"), *(cell for row in block["rows"] for cell in row)]
+        cited = {sid for part in parts for sid in SOURCE_PATTERN.findall(clean(part))}
+        refs = inline_refs([sid for sid in block.get("sources", []) if sid not in cited])
         if caption or refs:
             items.append(Paragraph(" ".join(x for x in (caption, refs) if x), sty["small"]))
         return items
@@ -567,7 +665,7 @@ def render(report: dict, output: Path) -> None:
                     continue
                 story.append(paragraph)
             elif kind == "subheading":
-                story.append(Paragraph(markup(block["text"]), sty["h2"]))
+                story.append(Paragraph(claim(block), sty["h2"]))
             elif kind == "bullets":
                 for item in block.get("items", []):
                     story.append(Paragraph("•  " + claim(item), sty["bullet"]))
@@ -601,14 +699,14 @@ def render(report: dict, output: Path) -> None:
         for src in report["sources"]:
             sid = clean(src["id"])
             url = clean(src.get("url"))
-            title = markup(src["title"])
+            title = font_text(clean(src["title"]))
             title_markup = f'<link href="{html.escape(url, quote=True)}" color="#2463A0">{title}</link>' if is_http_url(url) else title
-            details = [clean(src.get("publisher"))]
+            details = [clean(src.get(k)) for k in ("publisher", "origin", "locator")]
             if src.get("published"):
                 details.append(f'{label["published"]}: {clean(src["published"])}')
             if src.get("accessed"):
                 details.append(f'{label["accessed"]}: {clean(src["accessed"])}')
-            metadata = html.escape(" · ".join(v for v in details if v))
+            metadata = font_text(" · ".join(v for v in details if v))
             line = f"<b>[{sid}]</b> {title_markup}"
             if metadata:
                 line += f' <font color="#5C6A7A">— {metadata}</font>'
@@ -634,6 +732,25 @@ def render(report: dict, output: Path) -> None:
         doc.build(story, onFirstPage=footer, onLaterPages=footer)
 
 
+def check_pdf(report: dict, pdf) -> None:
+    """Check that the bibliography and in-text references survived rendering."""
+    pages = [page.extract_text() or "" for page in pdf.pages]
+    if not pages or not all(text.strip() for text in pages):
+        raise RuntimeError("Generated PDF has a page without extractable text")
+    text = re.sub(r"\s+", "", "\n".join(pages))
+    urls = {
+        str(action["/URI"])
+        for page in pdf.pages for annotation in (page.get("/Annots") or [])
+        if (action := annotation.get_object().get("/A")) and "/URI" in action
+    }
+    for source in report.get("sources", []):
+        sid = source["id"]
+        if text.count(f"[{sid}]") < 2:
+            raise RuntimeError(f"Missing PDF citation or bibliography entry for {sid}")
+        if source.get("url") and clean(source["url"]) not in urls:
+            raise RuntimeError(f"Missing PDF URL for {sid}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="UTF-8 report JSON")
@@ -655,7 +772,7 @@ def main() -> int:
             print(f"INVALID: {problem}", file=sys.stderr)
         return 2
     if args.check_only:
-        print("VALID: report data and source references")
+        print("VALID: structure, citation IDs and declared calculations. Review evidence manually.")
         return 0
     if not args.output:
         parser.error("output PDF path is required unless --check-only is used")
@@ -664,8 +781,7 @@ def main() -> int:
         from pypdf import PdfReader
 
         pdf = PdfReader(str(args.output))
-        if not pdf.pages or not any((p.extract_text() or "").strip() for p in pdf.pages):
-            raise RuntimeError("Generated PDF contains no extractable text")
+        check_pdf(report, pdf)
     except Exception as exc:
         print(f"PDF generation failed: {exc}", file=sys.stderr)
         return 1

@@ -7,11 +7,10 @@ venv/
 .env
 .env.*
 
-# Generated reports and local test artifacts
+# Generated reports and release archives
 report.json
 report.pdf
-tests/_test_report.json
-tests/_test_report.pdf
+/dist/
 
 # Operating systems and editors
 .DS_Store
